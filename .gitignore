@@ -1,0 +1,36 @@
+# RAD Studio / C++Builder build artifacts
+Win32/
+Win64/
+Win64x/
+Debug/
+Release/
+*.bpl
+*.bpi
+*.lib
+*.dcu
+*.dcp
+*.o
+*.obj
+*.d
+*.map
+*.rsm
+*.tds
+*.pdi
+*.ilc
+*.ild
+*.ilf
+*.ils
+*.res
+*.pch
+*.#00
+
+# RAD Studio IDE local & recovery files
+__history/
+__recovery/
+*.local
+*.identcache
+*.stat
+*.tvsconfig
+*.dsk
+*.deployproj
+*.otares

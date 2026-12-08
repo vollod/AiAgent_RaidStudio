@@ -8,7 +8,10 @@
 #include <ToolsAPI.hpp>
 #pragma clang diagnostic pop
 #include <Vcl.ActnList.hpp>
+#include <Vcl.ExtCtrls.hpp>
 #include <Vcl.Menus.hpp>
+#include <atomic>
+#include <functional>
 #include <memory>
 #include "AgentDockableForm.h"
 #include "AgentKeyBinding.h"
@@ -20,12 +23,27 @@ class TCppAgentWizard : public Toolsapi::TNotifierObject, public Toolsapi::IOTAW
 private:
     Vcl::Actnlist::TAction* FMenuAction;
     Vcl::Menus::TMenuItem* FMenuItem;
+    System::Classes::TComponent* FMenuWatcher;
+    Vcl::Extctrls::TTimer* FDeferredInitTimer;
+    int FDeferredRetryCount;
+    bool FIDEBindingsInitialized;
+    bool FShutdownStarted;
+    std::shared_ptr<std::atomic<bool>> FAliveFlag;
+    std::function<void()> FOnDestroyedCallback;
+
     Toolsapi::_di_IOTAMessageGroup FMessageGroup;
     TAgentDockableForm* FDockableForm;
     Toolsapi::_di_INTACustomDockableForm FDockableFormIntf;
     Toolsapi::_di_IOTAKeyboardBinding FKeyboardBindingIntf;
     int FKeyboardBindingIndex;
     std::shared_ptr<TCompilerErrorFixer> FErrorFixer;
+
+    bool __fastcall IsIDEUIMenuReady() const;
+    void __fastcall StopDeferredInitTimer();
+    void __fastcall StartDeferredInitTimer();
+    void __fastcall OnDeferredInitTimer(System::TObject* Sender);
+    void __fastcall TryCompleteIDEInitialization();
+    void __fastcall CompleteIDEInitialization();
 
     void __fastcall RegisterToolsMenuItem();
     void __fastcall UnregisterToolsMenuItem();
@@ -43,6 +61,12 @@ private:
 public:
     __fastcall TCppAgentWizard();
     __fastcall virtual ~TCppAgentWizard();
+
+    void __fastcall ScheduleDeferredIDEInit(
+        const std::shared_ptr<std::atomic<bool>>& AExternalAliveFlag = nullptr);
+    void __fastcall ShutdownIDEBindings();
+    void __fastcall SetOnDestroyedCallback(std::function<void()> ACallback);
+    void __fastcall HandleWatchedComponentRemoved(System::Classes::TComponent* AComponent);
 
     // System::IInterface
     virtual HRESULT __stdcall QueryInterface(const GUID& IID, void** Obj) override;

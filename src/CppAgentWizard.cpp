@@ -2,19 +2,316 @@
 #pragma hdrstop
 
 #include "CppAgentWizard.h"
+#include <System.SysUtils.hpp>
+#include <Vcl.Forms.hpp>
 //---------------------------------------------------------------------------
 #pragma package(smart_init)
+//---------------------------------------------------------------------------
+
+namespace
+{
+    class TWizardLifecycleWatcher : public System::Classes::TComponent
+    {
+    private:
+        TCppAgentWizard* FOwnerWizard;
+
+    protected:
+        virtual void __fastcall Notification(
+            System::Classes::TComponent* AComponent,
+            System::Classes::TOperation Operation) override
+        {
+            System::Classes::TComponent::Notification(AComponent, Operation);
+            if (Operation == System::Classes::TOperation::opRemove && FOwnerWizard != nullptr)
+            {
+                FOwnerWizard->HandleWatchedComponentRemoved(AComponent);
+            }
+        }
+
+    public:
+        __fastcall TWizardLifecycleWatcher(
+            System::Classes::TComponent* AOwner,
+            TCppAgentWizard* AWizard)
+            : System::Classes::TComponent(AOwner)
+            , FOwnerWizard(AWizard)
+        {
+        }
+
+        void __fastcall DetachWizard()
+        {
+            FOwnerWizard = nullptr;
+        }
+    };
+
+    Vcl::Menus::TMenuItem* __fastcall FindMenuItemByName(
+        Vcl::Menus::TMenuItem* AParent,
+        const System::UnicodeString& AName)
+    {
+        if (AParent == nullptr)
+        {
+            return nullptr;
+        }
+
+        if (System::Sysutils::SameText(AParent->Name, AName))
+        {
+            return AParent;
+        }
+
+        for (int i = 0; i < AParent->Count; ++i)
+        {
+            if (Vcl::Menus::TMenuItem* found = FindMenuItemByName(AParent->Items[i], AName))
+            {
+                return found;
+            }
+        }
+
+        return nullptr;
+    }
+
+    Vcl::Menus::TMenuItem* __fastcall FindToolsMenu(Vcl::Menus::TMainMenu* AMainMenu)
+    {
+        if (AMainMenu == nullptr || AMainMenu->Items == nullptr)
+        {
+            return nullptr;
+        }
+
+        if (Vcl::Menus::TMenuItem* byName = FindMenuItemByName(AMainMenu->Items, L"ToolsMenu"))
+        {
+            return byName;
+        }
+
+        for (int i = 0; i < AMainMenu->Items->Count; ++i)
+        {
+            Vcl::Menus::TMenuItem* item = AMainMenu->Items->Items[i];
+            if (item == nullptr)
+            {
+                continue;
+            }
+            System::UnicodeString cleanCaption = System::Sysutils::StringReplace(
+                item->Caption,
+                L"&",
+                L"",
+                System::Sysutils::TReplaceFlags() << System::Sysutils::rfReplaceAll).Trim();
+            if (System::Sysutils::SameText(cleanCaption, L"Tools"))
+            {
+                return item;
+            }
+        }
+
+        return nullptr;
+    }
+}
 //---------------------------------------------------------------------------
 
 __fastcall TCppAgentWizard::TCppAgentWizard()
     : Toolsapi::TNotifierObject()
     , FMenuAction(nullptr)
     , FMenuItem(nullptr)
+    , FMenuWatcher(nullptr)
+    , FDeferredInitTimer(nullptr)
+    , FDeferredRetryCount(0)
+    , FIDEBindingsInitialized(false)
+    , FShutdownStarted(false)
+    , FAliveFlag(std::make_shared<std::atomic<bool>>(true))
     , FDockableForm(nullptr)
     , FKeyboardBindingIndex(-1)
     , FErrorFixer(std::make_shared<TCompilerErrorFixer>())
 {
-    RegisterToolsMenuItem();
+    FMenuWatcher = new TWizardLifecycleWatcher(nullptr, this);
+}
+//---------------------------------------------------------------------------
+
+__fastcall TCppAgentWizard::~TCppAgentWizard()
+{
+    ShutdownIDEBindings();
+
+    if (FMenuWatcher != nullptr)
+    {
+        if (TWizardLifecycleWatcher* watcher = static_cast<TWizardLifecycleWatcher*>(FMenuWatcher))
+        {
+            watcher->DetachWizard();
+        }
+        delete FMenuWatcher;
+        FMenuWatcher = nullptr;
+    }
+
+    if (FOnDestroyedCallback)
+    {
+        auto cb = std::move(FOnDestroyedCallback);
+        FOnDestroyedCallback = nullptr;
+        cb();
+    }
+}
+//---------------------------------------------------------------------------
+
+void __fastcall TCppAgentWizard::SetOnDestroyedCallback(std::function<void()> ACallback)
+{
+    FOnDestroyedCallback = std::move(ACallback);
+}
+//---------------------------------------------------------------------------
+
+void __fastcall TCppAgentWizard::HandleWatchedComponentRemoved(System::Classes::TComponent* AComponent)
+{
+    if (AComponent == FMenuItem)
+    {
+        FMenuItem = nullptr;
+    }
+    else if (AComponent == FMenuAction)
+    {
+        FMenuAction = nullptr;
+    }
+    else if (AComponent == FDeferredInitTimer)
+    {
+        FDeferredInitTimer = nullptr;
+    }
+}
+//---------------------------------------------------------------------------
+
+void __fastcall TCppAgentWizard::ScheduleDeferredIDEInit(
+    const std::shared_ptr<std::atomic<bool>>& AExternalAliveFlag)
+{
+    if (FShutdownStarted || FIDEBindingsInitialized)
+    {
+        return;
+    }
+
+    std::shared_ptr<std::atomic<bool>> localAlive = FAliveFlag;
+    std::shared_ptr<std::atomic<bool>> externalAlive = AExternalAliveFlag;
+
+    System::Classes::TThread::ForceQueue(
+        nullptr,
+        [this, localAlive, externalAlive]() {
+            if (!localAlive || !localAlive->load())
+            {
+                return;
+            }
+            if (externalAlive && !externalAlive->load())
+            {
+                return;
+            }
+            TryCompleteIDEInitialization();
+        });
+}
+//---------------------------------------------------------------------------
+
+bool __fastcall TCppAgentWizard::IsIDEUIMenuReady() const
+{
+    if (!Toolsapi::BorlandIDEServices)
+    {
+        return false;
+    }
+
+    if (Vcl::Forms::Application == nullptr ||
+        Vcl::Forms::Application->Terminated ||
+        Vcl::Forms::Application->MainForm == nullptr)
+    {
+        return false;
+    }
+
+    Toolsapi::_di_INTAServices ntaServices;
+    if (Toolsapi::BorlandIDEServices->QueryInterface(
+            __uuidof(Toolsapi::INTAServices),
+            reinterpret_cast<void**>(&ntaServices)) != S_OK ||
+        !ntaServices)
+    {
+        return false;
+    }
+
+    Vcl::Menus::TMainMenu* mainMenu = ntaServices->GetMainMenu();
+    if (mainMenu == nullptr || FindToolsMenu(mainMenu) == nullptr)
+    {
+        return false;
+    }
+
+    if (ntaServices->GetActionList() == nullptr)
+    {
+        return false;
+    }
+
+    return true;
+}
+//---------------------------------------------------------------------------
+
+void __fastcall TCppAgentWizard::StopDeferredInitTimer()
+{
+    if (FDeferredInitTimer != nullptr)
+    {
+        FDeferredInitTimer->Enabled = false;
+        FDeferredInitTimer->OnTimer = nullptr;
+        if (FMenuWatcher != nullptr)
+        {
+            FDeferredInitTimer->RemoveFreeNotification(FMenuWatcher);
+        }
+        delete FDeferredInitTimer;
+        FDeferredInitTimer = nullptr;
+    }
+}
+//---------------------------------------------------------------------------
+
+void __fastcall TCppAgentWizard::StartDeferredInitTimer()
+{
+    if (FDeferredInitTimer == nullptr)
+    {
+        FDeferredInitTimer = new Vcl::Extctrls::TTimer(nullptr);
+        FDeferredInitTimer->Enabled = false;
+        FDeferredInitTimer->Interval = 150;
+        FDeferredInitTimer->OnTimer = OnDeferredInitTimer;
+        if (FMenuWatcher != nullptr)
+        {
+            FDeferredInitTimer->FreeNotification(FMenuWatcher);
+        }
+    }
+    FDeferredInitTimer->Enabled = true;
+}
+//---------------------------------------------------------------------------
+
+void __fastcall TCppAgentWizard::OnDeferredInitTimer(System::TObject* /*Sender*/)
+{
+    TryCompleteIDEInitialization();
+}
+//---------------------------------------------------------------------------
+
+void __fastcall TCppAgentWizard::TryCompleteIDEInitialization()
+{
+    if (!FAliveFlag || !FAliveFlag->load() || FShutdownStarted || FIDEBindingsInitialized)
+    {
+        StopDeferredInitTimer();
+        return;
+    }
+
+    if (Vcl::Forms::Application != nullptr && Vcl::Forms::Application->Terminated)
+    {
+        StopDeferredInitTimer();
+        return;
+    }
+
+    if (!IsIDEUIMenuReady() && FDeferredRetryCount < 40)
+    {
+        ++FDeferredRetryCount;
+        StartDeferredInitTimer();
+        return;
+    }
+
+    StopDeferredInitTimer();
+    CompleteIDEInitialization();
+}
+//---------------------------------------------------------------------------
+
+void __fastcall TCppAgentWizard::CompleteIDEInitialization()
+{
+    if (FShutdownStarted || FIDEBindingsInitialized)
+    {
+        return;
+    }
+    FIDEBindingsInitialized = true;
+
+    try
+    {
+        RegisterToolsMenuItem();
+    }
+    catch (const System::Sysutils::Exception& ex)
+    {
+        LogStartupMessage(L"[CppAgentPlugin] RegisterToolsMenuItem error: " + ex.Message);
+    }
 
     try
     {
@@ -46,12 +343,55 @@ __fastcall TCppAgentWizard::TCppAgentWizard()
 }
 //---------------------------------------------------------------------------
 
-__fastcall TCppAgentWizard::~TCppAgentWizard()
+void __fastcall TCppAgentWizard::ShutdownIDEBindings()
 {
-    UnregisterErrorFixer();
-    UnregisterKeyboardBinding();
-    UnregisterToolsMenuItem();
-    UnregisterDockablePanel();
+    if (FAliveFlag)
+    {
+        FAliveFlag->store(false);
+    }
+
+    StopDeferredInitTimer();
+
+    if (FShutdownStarted)
+    {
+        return;
+    }
+    FShutdownStarted = true;
+    FIDEBindingsInitialized = false;
+
+    try
+    {
+        UnregisterErrorFixer();
+    }
+    catch (...)
+    {
+    }
+
+    try
+    {
+        UnregisterKeyboardBinding();
+    }
+    catch (...)
+    {
+    }
+
+    try
+    {
+        UnregisterToolsMenuItem();
+    }
+    catch (...)
+    {
+    }
+
+    try
+    {
+        UnregisterDockablePanel();
+    }
+    catch (...)
+    {
+    }
+
+    FMessageGroup = nullptr;
 }
 //---------------------------------------------------------------------------
 
@@ -115,11 +455,15 @@ void __fastcall TCppAgentWizard::BeforeSave()
 
 void __fastcall TCppAgentWizard::Destroyed()
 {
-    UnregisterErrorFixer();
-    UnregisterKeyboardBinding();
-    UnregisterToolsMenuItem();
-    UnregisterDockablePanel();
-    FMessageGroup = nullptr;
+    ShutdownIDEBindings();
+
+    if (FOnDestroyedCallback)
+    {
+        auto cb = std::move(FOnDestroyedCallback);
+        FOnDestroyedCallback = nullptr;
+        cb();
+    }
+
     Toolsapi::TNotifierObject::Destroyed();
 }
 //---------------------------------------------------------------------------
@@ -152,6 +496,11 @@ Toolsapi::TWizardState __fastcall TCppAgentWizard::GetState()
 
 void __fastcall TCppAgentWizard::Execute()
 {
+    if (!FIDEBindingsInitialized && !FShutdownStarted)
+    {
+        TryCompleteIDEInitialization();
+    }
+
     if (FDockableForm != nullptr)
     {
         FDockableForm->ShowDockableForm();
@@ -171,7 +520,7 @@ void __fastcall TCppAgentWizard::OnOpenAgentMenuClick(System::TObject* /*Sender*
 
 void __fastcall TCppAgentWizard::RegisterDockablePanel()
 {
-    if (!Toolsapi::BorlandIDEServices)
+    if (FDockableForm != nullptr || !Toolsapi::BorlandIDEServices)
     {
         return;
     }
@@ -368,7 +717,7 @@ void __fastcall TCppAgentWizard::OnFixErrorAtCursorRequested()
 
 void __fastcall TCppAgentWizard::RegisterToolsMenuItem()
 {
-    if (!Toolsapi::BorlandIDEServices)
+    if (FMenuItem != nullptr || FMenuAction != nullptr || !Toolsapi::BorlandIDEServices)
     {
         return;
     }
@@ -382,11 +731,30 @@ void __fastcall TCppAgentWizard::RegisterToolsMenuItem()
         return;
     }
 
+    Vcl::Menus::TMainMenu* mainMenu = ntaServices->GetMainMenu();
+    Vcl::Menus::TMenuItem* toolsMenu = FindToolsMenu(mainMenu);
+
+    if (toolsMenu != nullptr)
+    {
+        if (Vcl::Menus::TMenuItem* existingItem = FindMenuItemByName(toolsMenu, L"CppAgentToolsMenuItem"))
+        {
+            if (existingItem->Parent != nullptr)
+            {
+                existingItem->Parent->Remove(existingItem);
+            }
+            delete existingItem;
+        }
+    }
+
     FMenuAction = new Vcl::Actnlist::TAction(nullptr);
     FMenuAction->Caption = L"C++ AI Agent";
     FMenuAction->Name = L"CppAgentOpenAction";
     FMenuAction->Category = L"Tools";
     FMenuAction->OnExecute = OnOpenAgentMenuClick;
+    if (FMenuWatcher != nullptr)
+    {
+        FMenuAction->FreeNotification(FMenuWatcher);
+    }
 
     if (Vcl::Actnlist::TCustomActionList* ideActions = ntaServices->GetActionList())
     {
@@ -396,8 +764,21 @@ void __fastcall TCppAgentWizard::RegisterToolsMenuItem()
     FMenuItem = new Vcl::Menus::TMenuItem(nullptr);
     FMenuItem->Name = L"CppAgentToolsMenuItem";
     FMenuItem->Action = FMenuAction;
+    if (FMenuWatcher != nullptr)
+    {
+        FMenuItem->FreeNotification(FMenuWatcher);
+    }
 
-    ntaServices->AddActionMenu(L"ToolsMenu", FMenuAction, FMenuItem, true, true);
+    const System::UnicodeString targetParentName =
+        (toolsMenu != nullptr && !toolsMenu->Name.IsEmpty())
+            ? toolsMenu->Name
+            : System::UnicodeString(L"ToolsMenu");
+    ntaServices->AddActionMenu(targetParentName, FMenuAction, FMenuItem, true, true);
+
+    if (FMenuItem->Parent == nullptr && toolsMenu != nullptr)
+    {
+        toolsMenu->Add(FMenuItem);
+    }
 }
 //---------------------------------------------------------------------------
 
@@ -405,6 +786,11 @@ void __fastcall TCppAgentWizard::UnregisterToolsMenuItem()
 {
     if (FMenuItem != nullptr)
     {
+        if (FMenuWatcher != nullptr)
+        {
+            FMenuItem->RemoveFreeNotification(FMenuWatcher);
+        }
+        FMenuItem->Action = nullptr;
         if (FMenuItem->Parent != nullptr)
         {
             FMenuItem->Parent->Remove(FMenuItem);
@@ -415,6 +801,11 @@ void __fastcall TCppAgentWizard::UnregisterToolsMenuItem()
 
     if (FMenuAction != nullptr)
     {
+        if (FMenuWatcher != nullptr)
+        {
+            FMenuAction->RemoveFreeNotification(FMenuWatcher);
+        }
+        FMenuAction->OnExecute = nullptr;
         FMenuAction->ActionList = nullptr;
         delete FMenuAction;
         FMenuAction = nullptr;
